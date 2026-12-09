@@ -4487,6 +4487,8 @@ SamsaFont.prototype.coordinatesFromFvs = function (axisSettings) {
 // SamsaInstance
 // - font is a SamsaFont
 // - userTuple is an initial tuple, *before* processing by avar
+// - options.avar1 (default true): set false to skip the avar version 1 per-axis segment maps
+// - options.avar2 (default true): set false to skip the avar version 2 ItemVariationStore deltas
 function SamsaInstance(font, axisSettings={}, options={}) {
 
 	this.font = font;
@@ -4494,6 +4496,8 @@ function SamsaInstance(font, axisSettings={}, options={}) {
 		this.name = options.name;
 	if (options.ppem)
 		this.ppem = options.ppem;
+	this.avar1 = options.avar1 !== false; // record how this instance was made
+	this.avar2 = options.avar2 !== false;
 	const {avar, gvar} = font; // destructure table data objects
 	this.axisSettings = {...axisSettings};
 	this.coordinates = font.coordinatesFromFvs(axisSettings); // the coordinates of the instance in user space
@@ -4528,28 +4532,35 @@ function SamsaInstance(font, axisSettings={}, options={}) {
 	// avar mappings must come first! since all subsequent variation operation use the tuple remapped by avar
 	// - the tuple supplied to the SamsaInstance() constructor is modified here (maybe it should be a copy)
 	// - maybe encapsulate avar transform in a function
+	// - options.avar1 and options.avar2 can disable either stage (this.avar1, this.avar2), e.g. for diagnostics
 	if (avar) {
 
 		// avar1
 		// - transform tuple into avar-v1-mapped tuple, one axis at a time
-		avar.axisSegmentMaps.forEach((map,a) => {
-			let n = tuple[a];
-			for (let m=0; m<map.length; m++) {
-				if (map[m][0] >= n) {
-					if (map[m][0] == n)
-						n = map[m][1];
-					else
-						n = map[m-1][1] + (map[m][1] - map[m-1][1]) * ( ( n - map[m-1][0] ) / ( map[m][0] - map[m-1][0] ) );
-					break;
+		// - skipped if this.avar1 is false: the tuple stays as tupleFromFvs() normalized it, linearly by fvar
+		if (this.avar1) {
+			avar.axisSegmentMaps.forEach((map,a) => {
+				let n = tuple[a];
+				for (let m=0; m<map.length; m++) {
+					if (map[m][0] >= n) {
+						if (map[m][0] == n)
+							n = map[m][1];
+						else
+							n = map[m-1][1] + (map[m][1] - map[m-1][1]) * ( ( n - map[m-1][0] ) / ( map[m][0] - map[m-1][0] ) );
+						break;
+					}
 				}
-			}
-			tuple[a] = n;
-		});
-		this.avar1Tuple = [...tuple]; // save the avar1-transformed tuple
+				tuple[a] = n;
+			});
+		}
+		this.avar1Tuple = [...tuple]; // save the avar1-transformed tuple (the linear tuple if avar1 was skipped), so that userTuple, avar1Tuple and tuple can always be compared
 
 		// avar2
 		// - instantiate the avar2 ItemVariationStore
-		if (avar.itemVariationStore) {
+		// - skipped if this.avar2 is false
+		// - the avar2 deltas are computed from the avar1 output, so {avar1: false, avar2: true} feeds the ItemVariationStore linear values:
+		//   this is a diagnostic view that no real renderer produces
+		if (this.avar2 && avar.itemVariationStore) {
 
 			// avar2 mappings
 			const deltas = font.itemVariationStoreInstantiate(avar.itemVariationStore, tuple);
@@ -4575,8 +4586,11 @@ function SamsaInstance(font, axisSettings={}, options={}) {
 			}
 		}
 	}
+	else {
+		this.avar1Tuple = [...tuple]; // no avar: avar1Tuple is the linear tuple
+	}
 
-	
+
 	// instantiate the item variation stores
 	// TODO: fix the logic of where this comes... it should probably happen only if(font.avar) rather than within if there are any ItemVariationStores
 	// then instantiate the other item variation stores
