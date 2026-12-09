@@ -4185,7 +4185,8 @@ SamsaFont.prototype.itemVariationStoreInstantiate = function (ivs, tuple) {
 		interpolatedDeltas[i] = [];
 		ivd.deltaSets.forEach(deltaSet => {
 			let d = 0;
-			deltaSet.forEach((delta, r) => d += scalars[ivd.regionIds[r]] * delta); // this is where the good stuff happens!
+			if (scalars) // if getVariationScalars() failed, keep the same shape but with all deltas 0, so callers indexing [outer][inner] get the default values
+				deltaSet.forEach((delta, r) => d += scalars[ivd.regionIds[r]] * delta); // this is where the good stuff happens!
 			interpolatedDeltas[i].push(d);
 		});
 	});
@@ -4202,11 +4203,17 @@ SamsaFont.prototype.getVariationScalars = function (ivs, tuple) {
 		console.error("ERROR: ivs.regions is not an array.");
 		return null;
 	}
-	else if (tuple.length !== ivs.axisCount) {
-		console.error("ERROR: tuple length does not match ivs.axisCount.");
+	else if (tuple.length < ivs.axisCount) {
+		console.error("ERROR: tuple length is less than ivs.axisCount.");
 		return null;
 	}
 	else {
+		// the spec requires ivs.axisCount == fvar.axisCount, but some fonts have fewer axes in an ivs (e.g. avar2 fonts that added axes without updating MVAR/HVAR/GDEF)
+		// - in that case use the first ivs.axisCount values of the tuple, and warn once per ivs
+		if (tuple.length > ivs.axisCount && !ivs.axisCountWarned) {
+			console.warn(`WARNING: tuple length (${tuple.length}) is greater than ivs.axisCount (${ivs.axisCount}); using the first ${ivs.axisCount} axes.`);
+			ivs.axisCountWarned = true;
+		}
 		ivs.regions.forEach(region => { // for each region...
 			// ... go thru each of the axisCount linearRegions in the region
 			let S = 1;
