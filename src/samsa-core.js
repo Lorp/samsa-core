@@ -511,6 +511,42 @@ const GVAR_DELTA_RUN_COUNT_MASK = 0x3f;
 const GVAR_POINTS_ARE_WORDS = 0x80;
 const GVAR_POINT_RUN_COUNT_MASK = 0x7f;
 
+// MVAR value tags: the table, byte offset and signedness of each field they vary
+// - https://learn.microsoft.com/en-us/typography/opentype/spec/mvar#value-tags
+// - gsp0..gsp9 are gasp rangeMaxPPEM values, at offset 4 + 4 * n
+const MVAR_FIELDS = {
+	hasc: ["OS/2", 68, true],  // sTypoAscender
+	hdsc: ["OS/2", 70, true],  // sTypoDescender
+	hlgp: ["OS/2", 72, true],  // sTypoLineGap
+	hcla: ["OS/2", 74, false], // usWinAscent
+	hcld: ["OS/2", 76, false], // usWinDescent
+	sbxs: ["OS/2", 10, true],  // ySubscriptXSize
+	sbys: ["OS/2", 12, true],  // ySubscriptYSize
+	sbxo: ["OS/2", 14, true],  // ySubscriptXOffset
+	sbyo: ["OS/2", 16, true],  // ySubscriptYOffset
+	spxs: ["OS/2", 18, true],  // ySuperscriptXSize
+	spys: ["OS/2", 20, true],  // ySuperscriptYSize
+	spxo: ["OS/2", 22, true],  // ySuperscriptXOffset
+	spyo: ["OS/2", 24, true],  // ySuperscriptYOffset
+	strs: ["OS/2", 26, true],  // yStrikeoutSize
+	stro: ["OS/2", 28, true],  // yStrikeoutPosition
+	xhgt: ["OS/2", 86, true],  // sxHeight (OS/2 version >= 2)
+	cpht: ["OS/2", 88, true],  // sCapHeight (OS/2 version >= 2)
+	hcrs: ["hhea", 18, true],  // caretSlopeRise
+	hcrn: ["hhea", 20, true],  // caretSlopeRun
+	hcof: ["hhea", 22, true],  // caretOffset
+	vasc: ["vhea", 4, true],   // ascent
+	vdsc: ["vhea", 6, true],   // descent
+	vlgp: ["vhea", 8, true],   // lineGap
+	vcrs: ["vhea", 18, true],  // caretSlopeRise
+	vcrn: ["vhea", 20, true],  // caretSlopeRun
+	vcof: ["vhea", 22, true],  // caretOffset
+	undo: ["post", 8, true],   // underlinePosition
+	unds: ["post", 10, true],  // underlineThickness
+};
+for (let n=0; n<10; n++)
+	MVAR_FIELDS["gsp" + n] = ["gasp", 4 + 4 * n, false]; // gaspRange[n].rangeMaxPPEM
+
 // COLRv1 paint types (multiple formats have the same type)
 const PAINT_LAYERS = 1;
 const PAINT_SHAPE = 2;
@@ -2649,7 +2685,7 @@ class SamsaBuffer extends DataView {
 	}
 
 	// encodeInstance is how we export a static font!
-	// - TODO: instantiate MVAR, cvar, GSUB etc.
+	// - TODO: instantiate GSUB, GPOS, GDEF etc.
 	encodeInstance(instance, options={}) {
 		options.format ??= "truetype";
 		options.checkSums ??= true;
@@ -2657,7 +2693,10 @@ class SamsaBuffer extends DataView {
 
 		const font = instance.font;
 		const numGlyphs = font.maxp.numGlyphs;
-		const tableListFiltered = font.tableList.filter(table => !["fvar", "gvar", "avar", "cvar", "HVAR", "VVAR", "MVAR", "STAT"].includes(table.tag)); // remove variable-specific tables
+		// remove variable-specific tables, and hinting tables: encodeGlyph does not yet write glyph instructions, so fpgm, cvt and prep
+		// would be unused, and hdmx, LTSH, VDMX hold pixel metrics of the default instance
+		// - the "cvt " case below (cvar instancing) is kept for when glyph instructions are written
+		const tableListFiltered = font.tableList.filter(table => !["fvar", "gvar", "avar", "cvar", "HVAR", "VVAR", "MVAR", "STAT", "fpgm", "cvt ", "prep", "hdmx", "LTSH", "VDMX"].includes(table.tag));
 		const tableListNew = [];
 		const tableDirectory = {}; // the new table directory
 		const locas = [0]; // TODO: use a Uint32Array and bit-shift to divide by 2 for max performance
@@ -2701,6 +2740,26 @@ class SamsaBuffer extends DataView {
 					break;
 				}
 		
+				case "cvt ": {
+					// copy the cvt table, then add the cvar deltas
+					const tableBufferU8 = new Uint8Array(table.buffer.buffer, table.buffer.byteOffset, table.length);
+					outputBufU8.set(tableBufferU8, this.tell());
+					if (font.tables.cvar && font.fvar && !instance.isDefault) {
+						const cvtCount = table.length >> 1;
+						const deltas = font.tables.cvar.buffer.decodeCvarDeltas(instance.tuple, font.fvar.axisCount, cvtCount);
+						for (let i=0; i<cvtCount; i++) {
+							if (deltas[i]) {
+								table.buffer.seek(2 * i);
+								const value = table.buffer.i16;
+								this.seek(tableNew.offset + 2 * i);
+								this.i16 = clamp(Math.round(value + deltas[i]), -32768, 32767);
+							}
+						}
+					}
+					this.seek(tableNew.offset + table.length);
+					break;
+				}
+
 				default: {
 					const tableBufferU8 = new Uint8Array(table.buffer.buffer, table.buffer.byteOffset, table.length);
 					outputBufU8.set(tableBufferU8, this.tell()); // copy the table buffer to outputBuf
@@ -2727,6 +2786,34 @@ class SamsaBuffer extends DataView {
 		this.u32 = 0;	
 		this.seek(tableDirectory.hhea.offset + 34); // fix hhea.numberOfHMetrics
 		this.u16 = hMetrics.length;
+
+		// MVAR: add the instance’s deltas to the fields of OS/2, hhea, vhea, post and gasp
+		// - fields absent from the font (missing table, short table, old OS/2 version, fewer gasp ranges) are skipped
+		if (instance.MVAR) {
+			for (const tag in instance.MVAR) {
+				const field = MVAR_FIELDS[tag];
+				const t = field && tableDirectory[field[0]];
+				if (!t)
+					continue;
+				const [tableTag, offset, signed] = field;
+				if (offset + 2 > t.length)
+					continue;
+				if (tableTag === "OS/2" && offset >= 86 && font["OS/2"].version < 2)
+					continue;
+				if (tableTag === "gasp") {
+					this.seek(t.offset + 2);
+					if ((offset - 4) / 4 >= this.u16) // numRanges
+						continue;
+				}
+				this.seek(t.offset + offset);
+				const value = Math.round((signed ? this.i16 : this.u16) + instance.MVAR[tag]);
+				this.seek(t.offset + offset);
+				if (signed)
+					this.i16 = clamp(value, -32768, 32767);
+				else
+					this.u16 = clamp(value, 0, 65535);
+			}
+		}
 
 		// table checkSums
 		if (options.checkSums) {
@@ -3035,6 +3122,68 @@ class SamsaBuffer extends DataView {
 				}	
 			}
 		});
+	}
+
+	// decodeCvarDeltas()
+	// - "this" is the cvar table buffer
+	// - returns an array of cvtCount net deltas (unrounded) for the normalized tuple
+	// - cvar has no shared tuples and no IUP: cvt entries not referenced by a tuple variation get no delta from it
+	// - https://learn.microsoft.com/en-us/typography/opentype/spec/cvar
+	decodeCvarDeltas(tuple, axisCount, cvtCount) {
+		const netDeltas = new Array(cvtCount).fill(0);
+		this.seek(4); // skip majorVersion, minorVersion
+		const _tupleCount = this.u16;
+		const tupleCount = _tupleCount & 0x0FFF;
+		const dataOffset = this.u16;
+		const bufS = new SamsaBuffer(this.buffer, this.byteOffset + dataOffset); // serialized data
+		const sharedPointIds = _tupleCount & GVAR_SHARED_POINT_NUMBERS ? bufS.decodePointIds() : null;
+		let serializedPos = bufS.tell();
+
+		for (let t=0; t<tupleCount; t++) {
+			const variationDataSize = this.u16;
+			const flags = this.u16;
+			const embedded = flags & GVAR_EMBEDDED_PEAK_TUPLE; // cvar requires embedded peaks; without one the tuple is invalid and gets S = 0
+			const peak = [], start = [], end = [];
+			for (let a=0; a<axisCount; a++)
+				peak[a] = embedded ? this.f214 : 0;
+			if (flags & GVAR_INTERMEDIATE_REGION) {
+				for (let a=0; a<axisCount; a++)
+					start[a] = this.f214;
+				for (let a=0; a<axisCount; a++)
+					end[a] = this.f214;
+			}
+
+			// scalar for this tuple; a region without intermediates is inferred as [min(peak,0), max(peak,0)], as the spec
+			let S = embedded ? 1 : 0;
+			for (let a=0; a<axisCount && S; a++) {
+				const p = peak[a], v = tuple[a];
+				if (p == 0 || v == p)
+					continue;
+				const s = start[a] ?? Math.min(p, 0), e = end[a] ?? Math.max(p, 0);
+				if (s > p || p > e || (s < 0 && e > 0)) // invalid region: ignore this axis, as the spec
+					continue;
+				if (v < s || v > e)
+					S = 0;
+				else if (v < p)
+					S *= (v - s) / (p - s);
+				else
+					S *= (e - v) / (e - p);
+			}
+
+			if (S) {
+				bufS.seek(serializedPos);
+				const pointIds = flags & GVAR_PRIVATE_POINT_NUMBERS ? bufS.decodePointIds() : (sharedPointIds ?? []);
+				const count = pointIds.length || cvtCount; // empty pointIds means all cvt entries
+				const deltas = bufS.decodeDeltas(count);
+				for (let d=0; d<count; d++) {
+					const id = pointIds.length ? pointIds[d] : d;
+					if (id < cvtCount)
+						netDeltas[id] += S * deltas[d];
+				}
+			}
+			serializedPos += variationDataSize;
+		}
+		return netDeltas;
 	}
 
 	// decodeTvts()
@@ -4110,8 +4259,9 @@ function SamsaFont(buf, options = {}) {
 
 	// load ItemVariationStores
 	const ivsTags = ["avar", "MVAR", "HVAR", "VVAR", "COLR", "GDEF" ];
+	// - only in variable fonts: a static font may still carry one (e.g. GDEF copied from a variable font), but it can have no effect without fvar axes
 	ivsTags.forEach(tag => {
-		if (this[tag] && this[tag].itemVariationStoreOffset) { // if itemVariationStoreOffset == 0 (legitimate at least in avar), do nothing
+		if (this.fvar && this[tag] && this[tag].itemVariationStoreOffset) { // if itemVariationStoreOffset == 0 (legitimate at least in avar), do nothing
 			buf.seek(this.tables[tag].offset + this[tag].itemVariationStoreOffset);
 			this[tag].itemVariationStore = this.ItemVariationStores[tag] = buf.decodeItemVariationStore();
 			console.assert(this[tag].itemVariationStore.axisCount == this.fvar.axisCount, "axisCount mismatch in ItemVariationStore");
