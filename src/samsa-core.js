@@ -901,36 +901,58 @@ SAMSAGLOBAL.TABLE_DECODERS = {
 			gvar.sharedTuples.push(tuple);
 		}
 
-		// Experimental code, intended to precalculate the scalars for the sharedTuples
-		// - the issue is that, occasionally (as in Bitter), some sharedTuples are intermediate so need their start and end explicitly read from the TVT for each glyph
-		// - the intermediate sharedTuples cannot be precalculated
-		// - the logic needs to be that IF the peak tuple is shared AND the tuple is non-intermediate, THEN we can precalculate the scalar
-		// - that is equivalent to checking that flag & 0xC000 == 0
-		// 
-		// this.gvar.sharedRegions = [];
-		// buf.seek(this.tables["gvar"].offset + this.gvar.sharedTuplesOffset);
-		// for (let t=0; t < this.gvar.sharedTupleCount; t++) {
-		// 	const region = [];
-		// 	for (let a=0; a<this.gvar.axisCount; a++) {
-		// 		const peak = buf.f214; // only the peak is stored, we create start and end
-		// 		if (peak < 0) {
-		// 			start = -1;
-		// 			end = 0;
-		// 		}
-		// 		else if (peak > 0) {
-		// 			start = 0;
-		// 			end = 1;
-		// 		}
-		// 		region.push([start, peak, end]);
-		// 	}
-		// 	this.gvar.sharedRegions.push(region);
-		// }
+		// region store: every distinct region (start, peak, end on each axis) used by any tvt, whether its peak is shared or embedded
+		// - built here, when the font loads, by scanning the tuple variation headers of every glyph
+		// - SamsaInstance computes one scalar per region (instance.gvarScalars), so each is computed once per instance, not once per glyph
+		// - this covers intermediate regions too, which the sharedTuples alone could not (Bitter has shared peaks with embedded start and end)
+		gvar.regions = [];
+		gvar.tvtRegionIds = []; // gvar.tvtRegionIds[g][t] is the regionId of the t’th tvt of glyph g
 
 		// get tupleOffsets array (TODO: we could get these offsets JIT)
 		buf.seek(20);
 		gvar.tupleOffsets = [];
 		for (let g=0; g <= font.maxp.numGlyphs; g++) { // <=
 			gvar.tupleOffsets[g] = gvar.flags & 0x01 ? buf.u32 : buf.u16 * 2;
+		}
+
+		// scan the tuple variation headers of all glyphs (not their deltas) for their regions
+		// - keyed on the raw header: a shared non-intermediate peak (the common case) is keyed by its tuple index alone, otherwise by
+		//   the header’s values; a region is decoded only when its key is new (two encodings of one region just give two equal regions)
+		const regionIds = new Map();
+		const axisCount = gvar.axisCount;
+		for (let g=0; g < font.maxp.numGlyphs; g++) {
+			const offset = gvar.tupleOffsets[g];
+			if (gvar.tupleOffsets[g+1] - offset <= 0)
+				continue;
+			buf.seek(gvar.glyphVariationDataArrayOffset + offset);
+			const tupleCount = buf.u16 & 0x0FFF;
+			buf.seekr(2); // dataOffset
+			const ids = gvar.tvtRegionIds[g] = [];
+			for (let t=0; t < tupleCount; t++) {
+				buf.seekr(2); // variationDataSize
+				const flags = buf.u16;
+				const n = (flags & GVAR_EMBEDDED_PEAK_TUPLE ? axisCount : 0) + (flags & GVAR_INTERMEDIATE_REGION ? 2 * axisCount : 0); // F2DOT14 values that follow
+				let key;
+				if (n === 0) {
+					key = flags & 0x0FFF; // a number: cannot collide with the string keys
+				}
+				else {
+					key = flags & GVAR_EMBEDDED_PEAK_TUPLE ? "e" : "s" + (flags & 0x0FFF);
+					const p = buf.tell();
+					for (let i=0; i<n; i++)
+						key += "," + buf.u16;
+					buf.seek(p);
+				}
+				let id = regionIds.get(key);
+				if (id === undefined) {
+					regionIds.set(key, id = gvar.regions.length);
+					gvar.regions.push(buf.decodeTvtRegion(flags, axisCount, gvar.sharedTuples)); // reads the n values
+				}
+				else {
+					buf.seekr(2 * n);
+				}
+				ids.push(id);
+			}
 		}
 	},
 
@@ -1199,6 +1221,22 @@ function endianness (str) {
 	const result = testDataView.getUint16(0); // BE
 	const endianness = result == 0x1234 ? "BE" : "LE";
 	return str === undefined ? endianness : str == endianness;
+}
+
+// regionScalar()
+// - the scalar of a region (arrays of start, peak, end per axis) at a normalized tuple
+// - https://learn.microsoft.com/en-us/typography/opentype/spec/otvaroverview#algorithm-for-interpolation-of-instance-values
+function regionScalar (tuple, start, peak, end, axisCount) {
+	let S = 1;
+	for (let a=0; a<axisCount; a++) {
+		const ua = tuple[a], p = peak[a];
+		if (p != 0) {
+			if (ua < start[a] || ua > end[a]) return 0;
+			else if (ua < p) S *= (ua - start[a]) / (p - start[a]);
+			else if (ua > p) S *= (end[a] - ua) / (end[a] - p);
+		}
+	}
+	return S;
 }
 
 function clamp (num, min, max) {
@@ -3186,6 +3224,37 @@ class SamsaBuffer extends DataView {
 		return netDeltas;
 	}
 
+	// decodeTvtRegion()
+	// - read the region of a tuple variation header, after its flags (tupleIndex) field
+	// - a region without intermediates is inferred as [min(peak,0), max(peak,0)], as the spec
+	// - on an axis where the region is invalid, start, peak and end become 0, so the axis is ignored, as the spec
+	// - returns { start, peak, end }, arrays of axisCount values (never the gvar.sharedTuples arrays themselves)
+	decodeTvtRegion(flags, axisCount, sharedTuples) {
+		const peak = flags & GVAR_EMBEDDED_PEAK_TUPLE ? [] : [...(sharedTuples[flags & 0x0FFF] ?? Array(axisCount).fill(0))];
+		const start = [], end = [];
+		if (flags & GVAR_EMBEDDED_PEAK_TUPLE) {
+			for (let a=0; a<axisCount; a++)
+				peak[a] = this.f214;
+		}
+		if (flags & GVAR_INTERMEDIATE_REGION) {
+			for (let a=0; a<axisCount; a++)
+				start[a] = this.f214;
+			for (let a=0; a<axisCount; a++)
+				end[a] = this.f214;
+			for (let a=0; a<axisCount; a++) {
+				if (start[a] > peak[a] || peak[a] > end[a] || (start[a] < 0 && end[a] > 0)) // invalid
+					start[a] = end[a] = peak[a] = 0;
+			}
+		}
+		else {
+			for (let a=0; a<axisCount; a++) {
+				start[a] = Math.min(peak[a], 0);
+				end[a] = Math.max(peak[a], 0);
+			}
+		}
+		return { start, peak, end };
+	}
+
 	// decodeTvts()
 	// - parse the tuple variation tables (tvts), also known as "delta sets with their tuples" for this glyph
 	// - we only get here from a gvar or cvar table
@@ -3194,7 +3263,6 @@ class SamsaBuffer extends DataView {
 		const tvts = [];
 		const font = glyph.font;
 		const gvar = font.gvar;
-		const axisCount = font.fvar.axisCount;
 
 		const offset = gvar.tupleOffsets[glyph.id];
 		const nextOffset = gvar.tupleOffsets[glyph.id+1];
@@ -3218,83 +3286,19 @@ class SamsaBuffer extends DataView {
 				this.seekr(2); // serializedDataSize (we assume serializedData is packed, so we don’t use this)
 				const flags = this.u16; // tupleIndex in the spec
 				const tupleIndex = flags & 0x0FFF;
+
+				// the region was read when the font was loaded (see the gvar decoder): skip its bytes here
+				this.seekr((flags & GVAR_EMBEDDED_PEAK_TUPLE ? gvar.axisCount * 2 : 0) + (flags & GVAR_INTERMEDIATE_REGION ? gvar.axisCount * 4 : 0));
+				const regionId = gvar.tvtRegionIds[glyph.id][t];
+				const region = gvar.regions[regionId];
 				const tvt = {
 					numPoints: 0,
-					sharedTupleId: -1,
-					peak: [],
-					start: [],
-					end: [],
-					tents: [],
+					sharedTupleId: flags & GVAR_EMBEDDED_PEAK_TUPLE ? -1 : tupleIndex,
+					regionId: regionId, // index into gvar.regions and instance.gvarScalars
+					peak: region.peak, // start, peak, end are shared with every tvt of the same region: do not modify them
+					start: region.start,
+					end: region.end,
 				};
-
-				// TODO: move to a "region of tents" all-integer representation, rather than peak, start, end arrays
-				// either (for a 4-axis font):
-				// region = [[p0,p1,p2,p3],[s0,s1,s2,s3],[e0,e1,e2,e3]]; // fewer objects in general and maybe quicker to read
-				// or
-				// region = [[p0,s0,e0],[p1,s1,e1],[p2,s2,e2],[p3,s3,e3]]; // more intuitive, and usually axisCount is max 3 or 4... each subarray is a "tent"
-				// also consider a single Int16Array
-				// use a switch on (tvt.flags & GVAR_EMBEDDED_PEAK_TUPLE & GVAR_INTERMEDIATE_REGION)
-
-				/*
-				const tell = this.tell();
-				for (let a=0; a<axisCount; a++) {
-					const peak = (flags & GVAR_EMBEDDED_PEAK_TUPLE) ? gvar.sharedTuples[tupleIndex][a] : this.f214;
-					tvt.tents.push(peak > 0 ? [peak, 0, 1] : [peak, -1, 0]);
-				}
-				if (flags & GVAR_INTERMEDIATE_REGION) {
-					for (let a=0; a<axisCount; a++) {
-						tvt.tents[a][1] = this.f214; // start
-					}
-					for (let a=0; a<axisCount; a++) {
-						tvt.tents[a][2] = this.f214; // end
-					}
-				}
-				for (const tent of tvt.tents) {
-					if (!isValidTent(tent))
-						tent[0] = tent[1] = tent[2] = 0;
-				}			
-				this.seek(tell);
-				console.log(tvt.tents);
-				*/
-				
-				if (flags & GVAR_EMBEDDED_PEAK_TUPLE) {
-					for (let a=0; a<axisCount; a++) {
-						tvt.peak[a] = this.f214;
-					}
-				}
-				else {
-					tvt.sharedTupleId = tupleIndex;
-					tvt.peak = gvar.sharedTuples[tupleIndex]; // set the whole peak array at once, TODO: it would be better if we thought in terms of regions, and assigned complete shared regions
-				}
-
-				if (flags & GVAR_INTERMEDIATE_REGION) {
-					for (let a=0; a<axisCount; a++) {
-						tvt.start[a] = this.f214;
-					}
-					for (let a=0; a<axisCount; a++) {
-						tvt.end[a] = this.f214;
-					}
-				}
-
-				// TODO: all these [a] indexes are ugly, think in terms of a region instead, each region having axisCount * [start,peak,end] arrays and optionally having a pre-made scalar
-				// fixups
-				// I think these are ok because "An intermediate-region tuple variation table additionally has start and end n-tuples".
-				// In practice, we could remove this whole block for well-formed fonts, but the spec asks us to force any invalid tuples to null
-				// The first "tvt.start[a] === undefined" block seems unnecessary
-				for (let a=0; a<axisCount; a++) {
-					if (tvt.start[a] === undefined) { // infer starts and ends from peaks: a shared peak *can* have "embedded" start and end tuples (see Bitter variable font)
-						// the spec infers the region [min(peak,0), max(peak,0)]: a peak of 0.5 has no effect beyond 0.5
-						tvt.start[a] = Math.min(tvt.peak[a], 0);
-						tvt.end[a] = Math.max(tvt.peak[a], 0);
-					}
-					else {
-						if (tvt.start[a] > tvt.peak[a] || tvt.peak[a] > tvt.end[a] || (tvt.start[a] < 0 && tvt.end[a] > 0)) { // invalid: this axis is ignored, as the spec
-							if (tvt.sharedTupleId >= 0 && tvt.peak === gvar.sharedTuples[tvt.sharedTupleId])
-								tvt.peak = [...tvt.peak]; // copy before writing, so the shared tuple used by other glyphs is not changed
-							tvt.start[a] = tvt.end[a] = tvt.peak[a] = 0;
-						}
-					}
-				}
 
 				// get pointIds and deltas from the serialized data
 				const pointIds = flags & GVAR_PRIVATE_POINT_NUMBERS ? bufS.decodePointIds() : sharedPointIds; // use private point ids or use the shared point ids
@@ -4656,7 +4660,7 @@ function SamsaInstance(font, axisSettings={}, options={}) {
 	const tuple = this.tuple;
 	this.glyphs = [];
 	this.deltaSets = {}; // deltaSets from ItemVariationStore: keys are "MVAR", "COLR" etc. Note that each set of deltas corresponds to different types of default item.
-	this.sharedScalars = []; // scalars for the sharedTuples are calculated just once per instance
+	this.gvarScalars = []; // scalars of gvar regions (font.gvar.regions), computed below once the tuple is final
 	const axisCount = font.fvar ? font.fvar.axisCount : 0;
 
 	// validate tuple
@@ -4774,28 +4778,14 @@ function SamsaInstance(font, axisSettings={}, options={}) {
 		}
 	});
 
-	// calculate instance.sharedScalars (they’re derived from gvar’s shared tuples using the current user tuple)
-	// - this caching should marginally speed things up
-	// - we index by the same ids used within the per-glyph tvt data deeper in gvar
-	// - note this calculation must come after avar calculation
+	// gvar region scalars: one per region of the whole font, so SamsaGlyph.instantiate() only looks them up
+	// - this must come after the avar calculation
 	if (gvar) {
-		gvar.sharedTuples.forEach(sharedTuple => {
-
-			let S=1;
-			for (let a=0; a<axisCount; a++) { // each element of sharedTuple is -1, 0 or 1 (it records peaks only, with implicit start and end
-				if (sharedTuple[a] == 0) // no effect, peak = 0 means do nothing, in other words *= 1
-					continue;
-				else if (tuple[a] == 0 || sharedTuple[a] * tuple[a] < 0) { // 1) if any of the contributing axes are zero, the scalar is zero; 2) if their signs are different, the scalar is zero
-					S = 0;
-					break;
-				}
-				S *= tuple[a]; // the only option left: the simple tent means that the scalar for each axis is equal to the absolute axis value (we fix the sign of S later, after potentially multiple sign flips)
-			}
-			this.sharedScalars.push(S >= 0 ? S : -S); // fix the sign, then append to this instance’s sharedScalars array
-			// TODO: we *can* use sharedScalars like this (they work as is in many fonts) but only in general if they are all non-intermediate, this have peak values -1, 0 or 1 (Bitter variable font violates this, for example)
-			// - because the start and end are not local but embedded deep in gvar, we cannot assume they are always the same values (they may very well be, and in theory we could check for this)
-			// - currently we are not using sharedScalars
-		});
+		this.gvarScalars = new Float64Array(gvar.regions.length);
+		for (let r=0; r < gvar.regions.length; r++) {
+			const { start, peak, end } = gvar.regions[r];
+			this.gvarScalars[r] = regionScalar(tuple, start, peak, end, gvar.axisCount);
+		}
 	}
 
 	// instantiate glyphs?
@@ -5846,7 +5836,7 @@ SamsaGlyph.prototype.instantiate = function(arg, options={}) {
 		iglyph.tuple = arg.tuple;
 	}
 	else if (validateTuple (arg, axisCount)) {
-		iglyph.tuple = tuple;
+		iglyph.tuple = arg;
 		// it’s a glyph without an instance... this feels dangerous, since we may need ItemVariationStore data that we are not yet calculating JIT
 	}
 	else {
@@ -5879,21 +5869,14 @@ SamsaGlyph.prototype.instantiate = function(arg, options={}) {
 	const NP = this.points.length;
 	if (SAMSA_SDX.length < NP) { const n = Math.max(NP, 2 * SAMSA_SDX.length); SAMSA_SDX = new Float64Array(n); SAMSA_SDY = new Float64Array(n); SAMSA_TOUCHED = new Uint8Array(n); }
 	const sdx = SAMSA_SDX, sdy = SAMSA_SDY, touched = SAMSA_TOUCHED, IX = iglyph.x, IY = iglyph.y;
+	const scalars = iglyph.instance ? iglyph.instance.gvarScalars : null;
 	this.tvts.forEach(tvt => {
 
 		sdx.fill(0, 0, NP); sdy.fill(0, 0, NP); touched.fill(0, 0, NP);
 		let pt, S, nTouched = 0;
 
-		S = 1
-		for (let a=0; a<axisCount; a++) {
-			const ua = iglyph.tuple[a];
-			const start = tvt.start[a], peak = tvt.peak[a], end = tvt.end[a];
-			if (peak != 0) {
-				if (ua < start || ua > end) { S = 0; break; }
-				else if (ua < peak) S *= (ua - start) / (peak - start);
-				else if (ua > peak) S *= (end - ua) / (end - peak);
-			}
-		}
+		// the region’s scalar: precomputed by the instance, or computed here for a glyph instantiated from a bare tuple
+		S = scalars ? scalars[tvt.regionId] : regionScalar(iglyph.tuple, tvt.start, tvt.peak, tvt.end, axisCount);
 
 		if (S != 0) {
 
