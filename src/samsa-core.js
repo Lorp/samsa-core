@@ -2084,7 +2084,7 @@ class SamsaBuffer extends DataView {
 		const metrics = options.metrics ?? [0, 0, 0, 0];
 		const glyphOffset = this.tell();
 		const glyph = byteLength ? new SamsaGlyph(this.decode(FORMATS.GlyphHeader)) : new SamsaGlyph();
-		if (options.id)
+		if (options.id !== undefined) // glyph 0 is a real glyph (.notdef): test for undefined, not truthiness
 			glyph.id = options.id;
 
 		// set offset & length
@@ -2255,7 +2255,9 @@ class SamsaBuffer extends DataView {
 			}
 		}
 
-		const points = glyph.points;
+		// planar glyphs (untouched instances) are read through x, y, flags; all others through points
+		const planar = glyph._planar === true, pts = planar ? null : (glyph.points || []);
+		const PX = planar ? glyph.x : pts.map(p => p[0]), PY = planar ? glyph.y : pts.map(p => p[1]), PF = planar ? glyph.flags : pts.map(p => p[2]);
 		const numPoints = glyph.numPoints;
 		const tell = this.tell();
 	
@@ -2266,11 +2268,11 @@ class SamsaBuffer extends DataView {
 	
 			// recalculate bbox
 			if (options.bbox) {
-				if (points && points[0]) {
+				if (numPoints > 0) {
 					let xMin, xMax, yMin, yMax;
-					[xMin,yMin] = [xMax,yMax] = points[0];
+					xMin = xMax = PX[0]; yMin = yMax = PY[0];
 					for (let pt=1; pt<numPoints; pt++) {
-						const P = points[pt][0], Q = points[pt][1];
+						const P = PX[pt], Q = PY[pt];
 						if (P<xMin)
 							xMin=P;
 						else if (P>xMax)
@@ -2458,19 +2460,19 @@ class SamsaBuffer extends DataView {
 						// Int16Array method
 						// - a bit faster, but does not work on LE platforms such as Mac M1
 						const fArray = new Uint8Array(this, this.p);
-						fArray[0] = points[0][2] | (options.overlapSimple ? 0x40 : 0x00); // set first flag byte (may also need the overlap bit)
+						fArray[0] = PF[0] | (options.overlapSimple ? 0x40 : 0x00); // set first flag byte (may also need the overlap bit)
 						for (let pt=1; pt<numPoints; pt++) {
-							fArray[pt] = points[pt][2];
+							fArray[pt] = PF[pt];
 						}
 
 						const pArray = new Int16Array(this, this.p + numPoints); // dangerous, since Int16Array uses platform byte order (M1 Mac does)
 						for (let pt=0; pt<numPoints; pt++) {
-							const x = points[pt][0];
+							const x = PX[pt];
 							pArray[pt] = x - cx;
 							cx = x;
 						}
 						for (let pt=0; pt<numPoints; pt++) {	
-							const y = points[pt][1];
+							const y = PY[pt];
 							pArray[numPoints+pt] = y - cy;
 							cy = y;
 						}
@@ -2478,19 +2480,19 @@ class SamsaBuffer extends DataView {
 					}
 					else {
 						// DataView method
-						this.u8 = points[0][2] | (options.overlapSimple ? 0x40 : 0x00); // set first flag byte (may also need the overlap bit)
+						this.u8 = PF[0] | (options.overlapSimple ? 0x40 : 0x00); // set first flag byte (may also need the overlap bit)
 						for (let pt=1; pt<numPoints; pt++) {
-							this.u8 = points[pt][2]; // write 1 byte for flag
+							this.u8 = PF[pt]; // write 1 byte for flag
 						}
 
 						for (let pt=0; pt<numPoints; pt++) {
-							const x = points[pt][0]
+							const x = PX[pt]
 							this.i16 = x - cx; // write 2 bytes for dx
 							cx = x;
 						}
 
 						for (let pt=0; pt<numPoints; pt++) {	
-							const y = points[pt][1];
+							const y = PY[pt];
 							this.i16 = y - cy; // write 2 bytes for dy
 							cy = y;
 						}
@@ -2505,9 +2507,9 @@ class SamsaBuffer extends DataView {
 					const dx=[], dy=[], flags=[];
 			
 					for (let pt=0; pt<numPoints; pt++) {
-						const X = dx[pt] = Math.round(points[pt][0]) - cx;
-						const Y = dy[pt] = Math.round(points[pt][1]) - cy;
-						let f = points[pt][2] & 0xc1; // preserve bits 0 (on-curve), 6 (overlaps), 7 (reserved)
+						const X = dx[pt] = Math.round(PX[pt]) - cx;
+						const Y = dy[pt] = Math.round(PY[pt]) - cy;
+						let f = PF[pt] & 0xc1; // preserve bits 0 (on-curve), 6 (overlaps), 7 (reserved)
 						if (X==0)
 							f |= 0x10;
 						else if (X >= -255 && X <= 255)
@@ -2519,8 +2521,8 @@ class SamsaBuffer extends DataView {
 							f |= (Y > 0 ? 0x24 : 0x04);
 		
 						flags[pt] = f;
-						cx = points[pt][0];
-						cy = points[pt][1];
+						cx += X; // track the coordinates as written (rounded), not the unrounded input
+						cy += Y;
 					}
 		
 					// overlap signal for Apple
@@ -2636,10 +2638,10 @@ class SamsaBuffer extends DataView {
 	
 		// store metrics (for simple, composite and empty glyphs)
 		if (options.metrics) {
-			options.metrics[0] = points[numPoints+0][0]; // lsb point, usually 0
-			options.metrics[1] = points[numPoints+1][0]; // advance point
-			options.metrics[2] = points[numPoints+2][1]; // top metric, usually 0 in horizontal glyphs
-			options.metrics[3] = points[numPoints+3][1]; // bottom metric, usually 0 in horizontal glyphs
+			options.metrics[0] = PX[numPoints+0]; // lsb point, usually 0
+			options.metrics[1] = PX[numPoints+1]; // advance point
+			options.metrics[2] = PY[numPoints+2]; // top metric, usually 0 in horizontal glyphs
+			options.metrics[3] = PY[numPoints+3]; // bottom metric, usually 0 in horizontal glyphs
 		}
 	
 		return this.tell() - tell; // size of binary glyph in bytes
@@ -2678,7 +2680,7 @@ class SamsaBuffer extends DataView {
 						const glyph = font.glyphs[g] ?? font.loadGlyphById(g);
 						const iglyph = glyph.instantiate(instance); // load & instantiate glyph, no decomposition
 						this.encodeGlyph(iglyph, { bbox: true, compression: +options.glyphCompression }); // "+" converts false -> 0, true -> 1"
-						hMetrics.push([Math.round(iglyph.points[iglyph.numPoints+1][0]), iglyph.xMin]); // advanceWidth, leftSideBearing
+						hMetrics.push([Math.round(iglyph._planar ? iglyph.x[iglyph.numPoints+1] : iglyph.points[iglyph.numPoints+1][0]), iglyph.xMin]); // advanceWidth, leftSideBearing
 						this.padToModulo(2);
 						locas.push(this.tell() - tableNew.offset); // since locas is initialized as [0], locas.length ends up as numGlyphs+1
 					}
@@ -4516,18 +4518,18 @@ function SamsaInstance(font, axisSettings={}, options={}) {
 
 	// round tuple to the nearest 1/16384 (ensures we get exactly 0, 1, -1 when we are off by a tiny amount)
 	// - the spec: "Convert the final, normalized 16.16 coordinate value to 2.14 by this method: add 0x00000002, and sign-extend shift to the right by 2." https://learn.microsoft.com/en-us/typography/opentype/spec/otvaroverview#coordinate-scales-and-normalization
+	// - the spec works in 16.16 through default normalization and avar1, then converts to 2.14: so round to 16.16 here, and to 2.14 after avar1 (below)
+	// - avar2 takes the 2.14 values as input and adds 2.14 deltas, so its results stay on the 2.14 grid
 	for (let a=0; a<axisCount; a++) {
-		tuple[a] = Math.round(tuple[a] * 16384) / 16384;
+		tuple[a] = Math.round(tuple[a] * 65536) / 65536;
 	}
 
-	// set isDefault
-	this.isDefault = true;
-	for (let v of tuple) {
-		if (v) {
-			this.isDefault = false;
-			break;
+	// convert 16.16 to 2.14, as the spec: add 2 to the 16.16 value and shift right by 2 (ties go up)
+	const to214 = () => {
+		for (let a=0; a<axisCount; a++) {
+			tuple[a] = ((Math.round(tuple[a] * 65536) + 2) >> 2) / 16384;
 		}
-	}		
+	};
 
 	// avar mappings must come first! since all subsequent variation operation use the tuple remapped by avar
 	// - the tuple supplied to the SamsaInstance() constructor is modified here (maybe it should be a copy)
@@ -4553,6 +4555,7 @@ function SamsaInstance(font, axisSettings={}, options={}) {
 				tuple[a] = n;
 			});
 		}
+		to214(); // avar1 output (or the linear tuple) becomes 2.14 before avar2
 		this.avar1Tuple = [...tuple]; // save the avar1-transformed tuple (the linear tuple if avar1 was skipped), so that userTuple, avar1Tuple and tuple can always be compared
 
 		// avar2
@@ -4587,8 +4590,12 @@ function SamsaInstance(font, axisSettings={}, options={}) {
 		}
 	}
 	else {
+		to214();
 		this.avar1Tuple = [...tuple]; // no avar: avar1Tuple is the linear tuple
 	}
+
+	// set isDefault, from the final 2.14 tuple (a tiny offset that rounds to 0 in 2.14 is the default)
+	this.isDefault = tuple.every(v => v == 0);
 
 
 	// instantiate the item variation stores
@@ -5626,6 +5633,32 @@ SamsaInstance.prototype.renderText = function (options={}) {
 
 //-------------------------------------------------------------------------------
 // SamsaGlyph
+// Planar point storage for instantiated glyphs: glyph.x, glyph.y, glyph.flags are plain arrays (V8 keeps arrays of
+// numbers as packed doubles; small typed arrays are slow to allocate). glyph.points stays available for existing code:
+// it is built on first use as an array of write-through views, so point[0], point[xy], [x, y] = point all work.
+class SamsaPointView {
+	constructor (g, i) { this.g = g; this.i = i; }
+	get 0 () { return this.g.x[this.i]; } set 0 (v) { this.g.x[this.i] = v; }
+	get 1 () { return this.g.y[this.i]; } set 1 (v) { this.g.y[this.i] = v; }
+	get 2 () { return this.g.flags[this.i]; } set 2 (v) { this.g.flags[this.i] = v; }
+	get length () { return 3; }
+	*[Symbol.iterator] () { yield this.g.x[this.i]; yield this.g.y[this.i]; yield this.g.flags[this.i]; }
+}
+// - glyph._planar is true while x, y, flags are the only source of truth; any use of glyph.points (get or set) clears it,
+//   so encodeGlyph then reads glyph.points, and replacing, pushing or assigning points can never leave stale x, y, flags behind
+function samsaPlanarPoints (iglyph) {
+	iglyph._planar = true;
+	Object.defineProperty(iglyph, "points", {
+		configurable: true, enumerable: true,
+		get () { const pts = new Array(this.x.length); for (let i = 0; i < pts.length; i++) pts[i] = new SamsaPointView(this, i);
+			this._planar = false;
+			Object.defineProperty(this, "points", { value: pts, writable: true, configurable: true, enumerable: true }); return pts; },
+		set (v) { this._planar = false;
+			Object.defineProperty(this, "points", { value: v, writable: true, configurable: true, enumerable: true }); } });
+}
+// scratch arrays for scaled deltas, reused by every instantiate() call
+let SAMSA_SDX = new Float64Array(256), SAMSA_SDY = new Float64Array(256), SAMSA_TOUCHED = new Uint8Array(256);
+
 function SamsaGlyph (init={}) {
 
 	this.id = init.id;
@@ -5685,101 +5718,66 @@ SamsaGlyph.prototype.instantiate = function(arg, options={}) {
 	iglyph.touched = []; // helpful for visualising variations
 	iglyph.viz = []; // visualization data
 
-	// instantiate points: copy the points of glyph into iglyph
-	let p=this.points.length;
-	while (--p >= 0) {
-		const point = this.points[p];
-		iglyph.points[p] = [point[0], point[1], point[2]]; // note that [...point] is slower :)
+	// instantiate points: the master's points are kept once in planar form; the instance copies them with slice()
+	if (!this._px || this._px.length !== this.points.length) {
+		const n = this.points.length; this._px = new Array(n); this._py = new Array(n); this._pf = new Array(n);
+		for (let q = 0; q < n; q++) { const P = this.points[q]; this._px[q] = P[0]; this._py[q] = P[1]; this._pf[q] = P[2]; }
 	}
+	iglyph.x = this._px.slice(); iglyph.y = this._py.slice(); iglyph.flags = this._pf.slice();
+	samsaPlanarPoints(iglyph);
+	const MX = this._px, MY = this._py;
 
 	// go through each tvt (=tuple variation table) for this glyph
+	const NP = this.points.length;
+	if (SAMSA_SDX.length < NP) { const n = Math.max(NP, 2 * SAMSA_SDX.length); SAMSA_SDX = new Float64Array(n); SAMSA_SDY = new Float64Array(n); SAMSA_TOUCHED = new Uint8Array(n); }
+	const sdx = SAMSA_SDX, sdy = SAMSA_SDY, touched = SAMSA_TOUCHED, IX = iglyph.x, IY = iglyph.y;
 	this.tvts.forEach(tvt => {
 
-		const scaledDeltas = [];
-		const touched = [];
-		let pt = this.points.length;
-		let S;
+		sdx.fill(0, 0, NP); sdy.fill(0, 0, NP); touched.fill(0, 0, NP);
+		let pt, S, nTouched = 0;
 
-		// initialize the scaledDeltas array to zero vectors
-		while (--pt >= 0) {
-			scaledDeltas[pt] = [0,0];
-		}
-
-		// sharedScalars are disabled for now
-		if (1) {
-			// go thru each axis, multiply a scalar S from individual scalars AS
-			// - if the current designspace location is outside of this tvt’s tuple, we get S = 0 and nothing is done
-			// - based on pseudocode from https://www.microsoft.com/typography/otspec/otvaroverview.htm
-			S = 1
-			for (let a=0; a<axisCount; a++) {
-				const ua = iglyph.tuple[a];
-				const [start, peak, end] = [tvt.start[a], tvt.peak[a], tvt.end[a]]; // TODO: store these as 3-element arrays
-				if (peak != 0) {
-					if (ua < start || ua > end) {
-						S = 0;
-						break;
-					}
-					else if (ua < peak)
-						S *= (ua - start) / (peak - start);
-					else if (ua > peak)
-						S *= (end - ua) / (end - peak);
-				}
+		S = 1
+		for (let a=0; a<axisCount; a++) {
+			const ua = iglyph.tuple[a];
+			const start = tvt.start[a], peak = tvt.peak[a], end = tvt.end[a];
+			if (peak != 0) {
+				if (ua < start || ua > end) { S = 0; break; }
+				else if (ua < peak) S *= (ua - start) / (peak - start);
+				else if (ua > peak) S *= (end - ua) / (end - peak);
 			}
 		}
-		else {
-			// use sharedScalars optimization
-			S = iglyph.instance.sharedScalars[tvt.sharedTupleId];
-		}
 
-
-		// now we can move the points by S * delta
-		// OPTIMIZE: it must be possible to optimize for the S==1 case, but attempts reduce speed...
 		if (S != 0) {
 
-			pt = this.points.length;
+			pt = NP;
 			while (--pt >= 0) {
-				const delta = tvt.deltas[pt];				
-				if (delta !== null && delta !== undefined) { // if not IUP
-					touched[pt] = true; // touched[] is just for this tvt; newGlyph.touched[] is for all tvts (in case we want to show IUP in UI) 
-					scaledDeltas[pt] = [S * delta[0], S * delta[1]];
+				const delta = tvt.deltas[pt];
+				if (delta !== null && delta !== undefined) {
+					touched[pt] = 1; nTouched++;
+					sdx[pt] = S * delta[0]; sdy[pt] = S * delta[1];
 				}
 			}
 
-			// IUP
-			// - TODO: ignore this step for composites (even though it is safe because numberOfContours<0)
-			// - OPTIMIZE: calculate IUP deltas when parsing, then a "deltas" variable can point either to the original deltas array or to a new scaled deltas array (hmm, rounding will be a bit different if IUP scaled deltas are always based on the 100% deltas)
-			if (!tvt.allPoints && this.numberOfContours > 0 && touched.length > 0 && !ignoreIUP) { // it would be nice to check "touched.length < glyph.points.length" but that won’t work with sparse arrays, and must also think about phantom points
-
-				// for each contour
+			if (!tvt.allPoints && this.numberOfContours > 0 && nTouched > 0 && !ignoreIUP) {
 				for (let c=0, startPt=0; c<this.numberOfContours; c++) {
-				
-					// OPTIMIZE: check here that the contour is actually touched
 					const numPointsInContour = this.endPts[c]-startPt+1;
-					let firstPrecPt = -1; // null value
+					let firstPrecPt = -1;
 					let precPt, follPt;
 					for (let p=startPt; p!=firstPrecPt; ) {
 						let pNext = (p-startPt+1)%numPointsInContour+startPt;
-						if (touched[p] && !touched[pNext]) { // found a precPt
-							// get precPt and follPt
+						if (touched[p] && !touched[pNext]) {
 							precPt = p;
 							follPt = pNext;
 							if (firstPrecPt == -1)
 								firstPrecPt = precPt;
 							do {
 								follPt = (follPt-startPt+1) % numPointsInContour + startPt;
-							} while (!touched[follPt]) // found the follPt
-
-							// perform IUP for x(0), then for y(1)
+							} while (!touched[follPt])
 							for (let xy=0; xy<=1; xy++) {
-
-								// IUP spec: https://www.microsoft.com/typography/otspec/gvar.htm#IDUP
-								const pA = this.points[precPt][xy];
-								const pB = this.points[follPt][xy];
-								const dA = scaledDeltas[precPt][xy];
-								const dB = scaledDeltas[follPt][xy];
-
+								const sd = xy ? sdy : sdx, M = xy ? MY : MX;
+								const pA = M[precPt], pB = M[follPt], dA = sd[precPt], dB = sd[follPt];
 								for (let q=pNext, D, T, Q; q!=follPt; q= (q-startPt+1) % numPointsInContour + startPt) {
-									Q = this.points[q][xy];
+									Q = M[q];
 									if (pA == pB)
 										D = dA == dB ? dA : 0;
 									else {
@@ -5788,33 +5786,27 @@ SamsaGlyph.prototype.instantiate = function(arg, options={}) {
 										else if (Q >= pA && Q >= pB)
 											D = pA > pB ? dA : dB;
 										else {
-											T = (Q - pA) / (pB - pA); // safe for divide-by-zero
+											T = (Q - pA) / (pB - pA);
 											D = (1-T) * dA + T * dB;
 										}
 									}
-									scaledDeltas[q][xy] += D;
+									sd[q] += D;
 								}
 							}
 							p = follPt;
 						}
-						else if (pNext == startPt && firstPrecPt == -1) // failed to find a precPt, so abandon this contour
+						else if (pNext == startPt && firstPrecPt == -1)
 							break;
 						else
 							p = pNext;
 					}
 					startPt = this.endPts[c]+1;
 				}
-			} // if IUP
+			}
 
-			// add the net deltas to the glyph
-			// TODO: Try to avoid this step for points that were not moved
-			// TODO: Understand whether rounding is definitely wrong here.
-			// - https://docs.microsoft.com/en-us/typography/opentype/spec/otvaroverview
-			iglyph.points.forEach((point, pt) => {
-				point[0] += scaledDeltas[pt][0];
-				point[1] += scaledDeltas[pt][1];
-			});
+			for (let q = 0; q < NP; q++){ IX[q] += sdx[q]; IY[q] += sdy[q]; }
 		}
+		const scaledDeltas = options.visualization ? Array.from(sdx.subarray(0, NP), (x, q) => [x, sdy[q]]) : null;
 
 		// store S and scaledDeltas so we can use them in visualization
 		// - maybe we should recalculate multiple AS values and 1 S value in the GUI so we don’t add load to samsa-core
