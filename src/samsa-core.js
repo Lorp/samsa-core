@@ -3283,18 +3283,16 @@ class SamsaBuffer extends DataView {
 				// The first "tvt.start[a] === undefined" block seems unnecessary
 				for (let a=0; a<axisCount; a++) {
 					if (tvt.start[a] === undefined) { // infer starts and ends from peaks: a shared peak *can* have "embedded" start and end tuples (see Bitter variable font)
-						if (tvt.peak[a] > 0) {
-							tvt.start[a] = 0;
-							tvt.end[a] = 1;
-						}
-						else {
-							tvt.start[a] = -1;
-							tvt.end[a] = 0;
-						}
+						// the spec infers the region [min(peak,0), max(peak,0)]: a peak of 0.5 has no effect beyond 0.5
+						tvt.start[a] = Math.min(tvt.peak[a], 0);
+						tvt.end[a] = Math.max(tvt.peak[a], 0);
 					}
 					else {
-						if ((tvt.start[a] > tvt.end[a]) || (tvt.start[a] < 0 && tvt.end[a] > 0)) // force null if invalid
+						if (tvt.start[a] > tvt.peak[a] || tvt.peak[a] > tvt.end[a] || (tvt.start[a] < 0 && tvt.end[a] > 0)) { // invalid: this axis is ignored, as the spec
+							if (tvt.sharedTupleId >= 0 && tvt.peak === gvar.sharedTuples[tvt.sharedTupleId])
+								tvt.peak = [...tvt.peak]; // copy before writing, so the shared tuple used by other glyphs is not changed
 							tvt.start[a] = tvt.end[a] = tvt.peak[a] = 0;
+						}
 					}
 				}
 
